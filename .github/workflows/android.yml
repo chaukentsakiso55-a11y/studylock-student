@@ -1,0 +1,132 @@
+name: StudyLock Student build
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      STUDYLOCK_FIREBASE_API_KEY: ${{ secrets.STUDYLOCK_FIREBASE_API_KEY }}
+      STUDYLOCK_FIREBASE_PROJECT_ID: studylock-family
+      STUDYLOCK_FIREBASE_STORAGE_BUCKET: studylock-family.firebasestorage.app
+      STUDYLOCK_OFFLINE_LIBRARY_STORAGE_PATH: offline-tutor-library/studylock-reference-library-v1.db
+      # Debug/CI builds always use Google's TEST ads. Set to "true" only for a real release build.
+      STUDYLOCK_ADS_LIVE: "false"
+      STUDYLOCK_ADMOB_REWARDED_ID: ${{ secrets.STUDYLOCK_ADMOB_REWARDED_ID }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Check the Firebase key secret
+        run: |
+          if [ -z "$STUDYLOCK_FIREBASE_API_KEY" ]; then
+            echo "::warning::STUDYLOCK_FIREBASE_API_KEY secret is not set. The APK will build but cloud sync and AI will not work."
+          fi
+      - name: Build offline dictionary
+        run: |
+          mkdir -p .dictionary-build
+          npm install --prefix .dictionary-build wordnet-db@3.1.14 --ignore-scripts --no-audit --no-fund
+          python3 scripts/build_offline_dictionary.py \
+            --wordnet-dir .dictionary-build/node_modules/wordnet-db/dict \
+            --output app/src/main/assets/studylock_dictionary.db \
+            --cache-dir .dictionary-cache
+          python3 scripts/check_offline_dictionary.py app/src/main/assets/studylock_dictionary.db
+      - name: Verify exact HTML
+        run: bash scripts/verify-html.sh
+      - name: Verify WebView JavaScript
+        run: |
+          for f in app/src/main/assets/*.js; do node --check "$f"; done
+          node scripts/check-quiz-gate.js
+          node scripts/check-weekly-blocklist-performance.js
+          node scripts/check-fullscreen-performance.js
+          node scripts/check-version-113.js
+          node scripts/check-no-fullscreen-regression.js
+          node scripts/check-protection-onboarding.js
+          node scripts/check-auto-ai-offline-dictionary.js
+          node scripts/check-downloadable-offline-library.js
+          node scripts/check-parent-command-protocol.js
+          node scripts/check-economy.js
+      - name: Build Student and Wear OS APKs
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug :wear:assembleDebug --stacktrace
+      - name: Stage APK artifacts
+        run: |
+          mkdir -p build-artifacts
+          cp app/build/outputs/apk/debug/app-debug.apk build-artifacts/studylock-student.apk
+          cp wear/build/outputs/apk/debug/wear-debug.apk build-artifacts/studylock-wear.apk
+          sha256sum build-artifacts/*.apk > build-artifacts/SHA256SUMS-ci.txt
+      - name: Verify APK package and signature
+        run: |
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)"
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -1)"
+          "$APKSIGNER" verify --verbose build-artifacts/studylock-student.apk
+          "$AAPT" dump badging build-artifacts/studylock-student.apk | grep "package: name='com.studylock.student'"
+          "$AAPT" dump xmltree build-artifacts/studylock-student.apk AndroidManifest.xml | grep "com.cyberpulse.studylock.MainActivity"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StudyLock-Student
+          path: |
+            build-artifacts/studylock-student.apk
+            build-artifacts/studylock-wear.apk
+            build-artifacts/SHA256SUMS-ci.txt
+          if-no-files-found: error
+      # Tests and lint run AFTER the APK is saved and never block it. Read the report and fix warnings.
+      - name: Unit tests and lint (report only)
+        continue-on-error: true
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :wear:lintDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: StudyLock-Student-lint-and-test-reports
+          path: |
+            app/build/reports/**
+            wear/build/reports/**
+          if-no-files-found: ignore
+
+  device-smoke:
+    needs: build
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: StudyLock-Student
+          path: release-artifacts
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install, launch, upgrade and reinstall
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          profile: pixel_2
+          disable-animations: true
+          script: |
+            adb install release-artifacts/studylock-student.apk
+            adb shell am start -W -n com.studylock.student/com.cyberpulse.studylock.MainActivity
+            sleep 3
+            adb shell pidof com.studylock.student
+            adb install -r release-artifacts/studylock-student.apk
+            adb shell am force-stop com.studylock.student
+            adb shell am start -W -n com.studylock.student/com.cyberpulse.studylock.MainActivity
+            sleep 2
+            adb shell pidof com.studylock.student
