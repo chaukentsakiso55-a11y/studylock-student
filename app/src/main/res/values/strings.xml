@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">StudyLock</string>
+    <string name="accessibility_service_description">Blocks the apps and websites you choose, only while a StudyLock focus session is active. To recognise blocked websites it reads the address bar of supported browsers. It does not store or send what it reads.</string>
+    <string name="music_channel_name">StudyLock background music</string>
+</resources>
